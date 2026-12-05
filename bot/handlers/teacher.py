@@ -1,6 +1,7 @@
 """Преподаватель: окна, расписание, ученики, рассылка, настройки."""
 
 import asyncio
+import contextlib
 import logging
 from datetime import date, datetime, time, timedelta, timezone
 
@@ -16,11 +17,13 @@ from bot import repo
 from bot.config import Config
 from bot.filters import IsTeacher
 from bot.keyboards import (
-    BTN_BROADCAST, BTN_SCHEDULE, BTN_SETTINGS, BTN_SLOTS, BTN_STUDENTS, ApproveCb, AssignCb,
-    BroadcastCb, LessonCb, TEACHER_BUTTONS, NewSlotDayCb, RepeatCb, SchedCb, SettingCb, StudentCb, StudentsCb,
+    BTN_BROADCAST, BTN_PAYMENTS, BTN_SCHEDULE, BTN_SETTINGS, BTN_SLOTS, BTN_STUDENTS, ApproveCb,
+    AssignCb, BroadcastCb, DurationCb, LessonCb, TEACHER_BUTTONS, NewSlotDayCb, PayCb, RepeatCb,
+    SchedCb, SettingCb, StudentCb, StudentsCb,
     close_button, confirm_kb, student_menu,
 )
-from bot.repo import BookResult
+from bot.pricing import fmt_lessons, fmt_money, parse_adjustment, to_decimal
+from bot.repo import BookResult, lesson_cost
 from bot.timeutil import (
     build_starts, fmt_day, fmt_day_long, fmt_dt, fmt_time, local, parse_date, parse_times,
     week_bounds,
@@ -48,7 +51,12 @@ def _back(text: str, cb) -> InlineKeyboardButton:
 class NewSlots(StatesGroup):
     date_text = State()
     times = State()
+    duration = State()
     repeat = State()
+
+
+class EditBalance(StatesGroup):
+    value = State()
 
 
 class Broadcast(StatesGroup):
@@ -117,24 +125,43 @@ async def slots_date_text(message: Message, state: FSMContext, config: Config):
 
 
 @router.message(NewSlots.times, F.text, NOT_MENU)
-async def slots_times(message: Message, state: FSMContext):
+async def slots_times(message: Message, state: FSMContext, pool: asyncpg.Pool):
     try:
         times = parse_times(message.text)
     except ValueError as e:
         await message.answer(f"{e}\nПопробуйте ещё раз или /cancel.")
         return
     await state.update_data(times=[t.strftime("%H:%M") for t in times])
-    await state.set_state(NewSlots.repeat)
+    await state.set_state(NewSlots.duration)
 
+    default = int((await repo.get_settings(pool))["lesson_duration"])
+    kb = InlineKeyboardBuilder()
+    for minutes in sorted({45, 60, 90, default}):
+        cost = fmt_lessons(lesson_cost(minutes))
+        mark = " ✓" if minutes == default else ""
+        kb.button(text=f"{minutes} мин ({cost}){mark}", callback_data=DurationCb(minutes=minutes))
+    kb.adjust(1)
+    await message.answer(
+        f"Время: <b>{', '.join(t.strftime('%H:%M') for t in times)}</b>\n\n"
+        "Сколько длится урок? (в скобках — сколько уроков спишется с баланса ученика)",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(NewSlots.duration, DurationCb.filter())
+async def slots_duration(callback: CallbackQuery, callback_data: DurationCb, state: FSMContext):
+    await state.update_data(duration=callback_data.minutes)
+    await state.set_state(NewSlots.repeat)
     kb = InlineKeyboardBuilder()
     kb.button(text="Только этот день", callback_data=RepeatCb(weeks=1))
     for weeks in (4, 8, 12):
         kb.button(text=f"Каждую неделю, {weeks} нед.", callback_data=RepeatCb(weeks=weeks))
     kb.adjust(1)
-    await message.answer(
-        f"Время: <b>{', '.join(t.strftime('%H:%M') for t in times)}</b>\n\nПовторять каждую неделю?",
+    await callback.message.edit_text(
+        f"Длительность: <b>{callback_data.minutes} мин</b>\n\nПовторять каждую неделю?",
         reply_markup=kb.as_markup(),
     )
+    await callback.answer()
 
 
 @router.callback_query(NewSlots.repeat, RepeatCb.filter())
@@ -144,7 +171,7 @@ async def slots_create(callback: CallbackQuery, callback_data: RepeatCb, state: 
     await state.clear()
     day = date.fromisoformat(data["day"])
     times = [time.fromisoformat(t) for t in data["times"]]
-    duration = int((await repo.get_settings(pool))["lesson_duration"])
+    duration = int(data["duration"])
 
     now = _now()
     created, skipped_overlap, skipped_past = [], 0, 0
@@ -242,12 +269,21 @@ async def lesson_view(callback: CallbackQuery, callback_data: LessonCb,
         await callback.answer("Этого окна уже нет", show_alert=True)
         return
     students = await repo.lesson_students(pool, lesson["id"])
+    ended = lesson["start_at"] + timedelta(minutes=lesson["duration_min"]) <= _now()
 
     text = f"<b>{fmt_dt(lesson['start_at'], config.tz)}</b>, {lesson['duration_min']} мин\n\n"
     kb = InlineKeyboardBuilder()
     if students:
-        text += "Ученик: " + ", ".join(name_with_username(s) for s in students)
-        kb.button(text="❌ Отменить урок", callback_data=LessonCb(lesson_id=lesson["id"], action="cancel"))
+        text += "Ученик: " + ", ".join(
+            f"{name_with_username(s)} (баланс: {fmt_lessons(s['balance'])})" for s in students
+        )
+        if ended:
+            text += ("\n\nУрок прошёл, уроки списаны. Если урока не было — "
+                     "верните уроки в карточке ученика (👥 Ученики → имя → 💰 Изменить баланс).")
+        else:
+            kb.button(text="❌ Отменить урок", callback_data=LessonCb(lesson_id=lesson["id"], action="cancel"))
+    elif ended:
+        text += "Окно прошло, никто не записался."
     else:
         text += "Свободно — никто не записан."
         kb.button(text="👤 Записать ученика", callback_data=LessonCb(lesson_id=lesson["id"], action="assign"))
@@ -283,6 +319,10 @@ async def lesson_cancel_confirm(callback: CallbackQuery, callback_data: LessonCb
 @router.callback_query(LessonCb.filter(F.action == "cancel_ok"))
 async def lesson_cancel_do(callback: CallbackQuery, callback_data: LessonCb,
                            pool: asyncpg.Pool, config: Config, bot: Bot):
+    existing = await repo.get_lesson(pool, callback_data.lesson_id)
+    if existing and existing["start_at"] + timedelta(minutes=existing["duration_min"]) <= _now():
+        await callback.answer("Урок уже прошёл — отменять нечего", show_alert=True)
+        return
     lesson, students = await repo.cancel_lesson(pool, callback_data.lesson_id)
     if lesson is None:
         await callback.answer("Этого окна уже нет", show_alert=True)
@@ -342,11 +382,14 @@ async def lesson_assign_do(callback: CallbackQuery, callback_data: AssignCb,
         f"📌 Преподаватель записал(а) вас на урок <b>{when}</b>.\n"
         "Напомню за сутки и за час. Все записи — в «📚 Мои уроки».",
     )
+    bal = await repo.user_balance(pool, student["id"])
     kb = InlineKeyboardBuilder()
     kb.button(text="◀ К расписанию", callback_data=SchedCb(week=_week_of(lesson["start_at"], config)))
     await callback.message.edit_text(
         f"✅ {name_with_username(student)} записан(а) на {when}."
-        + ("" if sent else "\n⚠️ Не удалось отправить ученику уведомление."),
+        + ("" if sent else "\n⚠️ Не удалось отправить ученику уведомление.")
+        + (f"\n⚠️ Оплаченных уроков не хватает: свободно {fmt_lessons(bal['available'])}. "
+           "После урока баланс уйдёт в минус." if bal["available"] < 0 else ""),
         reply_markup=kb.as_markup(),
     )
     await callback.answer()
@@ -377,8 +420,10 @@ async def _students_view(pool) -> tuple[str, InlineKeyboardMarkup]:
     if not approved:
         lines.append("Пока никого. Отправьте ученикам ссылку на бота — они пришлют заявку.")
     for i, s in enumerate(approved, 1):
-        upcoming = f" — записей: {s['upcoming']}" if s["upcoming"] else ""
-        lines.append(f"{i}. {name_with_username(s)}{upcoming}")
+        balance = to_decimal(s["balance"])
+        money = f"долг {fmt_lessons(-balance)} ⚠️" if balance < 0 else fmt_lessons(balance)
+        upcoming = f", записей: {s['upcoming']}" if s["upcoming"] else ""
+        lines.append(f"{i}. {name_with_username(s)} — {money}{upcoming}")
 
     student_buttons = InlineKeyboardBuilder()
     for s in approved:
@@ -441,14 +486,18 @@ async def approve(callback: CallbackQuery, callback_data: ApproveCb,
 async def _student_view(pool, config: Config, user) -> tuple[str, InlineKeyboardMarkup]:
     lessons = await repo.user_upcoming(pool, user["id"])
     status = {"approved": "активен", "pending": "ждёт одобрения", "blocked": "заблокирован"}[user["status"]]
+    bal = await repo.user_balance(pool, user["id"])
     lines = [f"<b>{name_with_username(user)}</b>", f"Статус: {status}"]
     if user["email"]:
         lines.append(f"Email: {h(user['email'])}")
+    lines.append(f"💰 Баланс: {fmt_lessons(bal['balance'])}"
+                 + (f" (под записи: {fmt_lessons(bal['reserved'])})" if bal["reserved"] else ""))
     lines.append("")
     lines.append("Ближайшие уроки:" if lessons else "Записей нет.")
     lines += [f"• {fmt_dt(lesson['start_at'], config.tz)}" for lesson in lessons]
 
     kb = InlineKeyboardBuilder()
+    kb.button(text="💰 Изменить баланс", callback_data=StudentCb(user_id=user["id"], action="balance"))
     if user["status"] == "approved":
         kb.button(text="🚫 Заблокировать", callback_data=StudentCb(user_id=user["id"], action="block"))
     elif user["status"] == "blocked":
@@ -485,6 +534,105 @@ async def student_block(callback: CallbackQuery, callback_data: StudentCb, pool:
                               "при необходимости отмените их в расписании.", show_alert=True)
     else:
         await callback.answer("Разблокирован(а)")
+
+
+@router.callback_query(StudentCb.filter(F.action == "balance"))
+async def balance_edit_start(callback: CallbackQuery, callback_data: StudentCb, state: FSMContext,
+                             pool: asyncpg.Pool):
+    user = await repo.get_user(pool, callback_data.user_id)
+    if user is None:
+        await callback.answer("Ученик не найден", show_alert=True)
+        return
+    await state.set_state(EditBalance.value)
+    await state.update_data(user_id=user["id"])
+    await callback.message.answer(
+        f"Баланс {name_with_username(user)}: {fmt_lessons(user['balance'])}\n\n"
+        "Сколько уроков начислить или списать? Например:\n"
+        "<code>+5</code> — оплатил наличными\n<code>-1</code> — пропустил без предупреждения\n"
+        "Можно добавить причину через пробел: <code>+1 урок не состоялся</code>\n\n/cancel — отмена"
+    )
+    await callback.answer()
+
+
+@router.message(EditBalance.value, F.text, NOT_MENU)
+async def balance_edit_save(message: Message, state: FSMContext, pool: asyncpg.Pool,
+                            config: Config, bot: Bot):
+    number, _, note = message.text.strip().partition(" ")
+    try:
+        delta = parse_adjustment(number)
+    except ValueError as e:
+        await message.answer(f"{e}. Попробуйте ещё раз или /cancel.")
+        return
+    user_id = (await state.get_data())["user_id"]
+    await state.clear()
+    note = note.strip()[:200]
+    new_balance = await repo.adjust_balance(pool, user_id, delta, note)
+    user = await repo.get_user(pool, user_id)
+
+    sign = "+" if delta > 0 else "−"
+    if user["telegram_id"]:
+        await safe_send(
+            bot, user["telegram_id"],
+            f"💰 Преподаватель {'начислил(а)' if delta > 0 else 'списал(а)'} {fmt_lessons(abs(delta))}"
+            + (f" ({h(note)})" if note else "")
+            + f".\nБаланс: <b>{fmt_lessons(new_balance)}</b>",
+        )
+    text, markup = await _student_view(pool, config, user)
+    await message.answer(f"Готово: {sign}{fmt_lessons(abs(delta))} ✅\n\n{text}", reply_markup=markup)
+
+
+# =====================================================================
+# Оплаты
+# =====================================================================
+
+@router.message(F.text == BTN_PAYMENTS)
+async def payments_cmd(message: Message, state: FSMContext, pool: asyncpg.Pool):
+    await state.clear()
+    pending = await repo.pending_payments(pool)
+    if not pending:
+        await message.answer("Новых заявок на оплату нет 👌\n\n"
+                             "Начислить уроки вручную (например, за наличные) можно в карточке ученика: "
+                             "👥 Ученики → имя → 💰 Изменить баланс.")
+        return
+    await message.answer(f"💳 Заявок на оплату: {len(pending)}")
+    for p in pending:
+        kb = InlineKeyboardBuilder()
+        kb.button(text="✅ Оплачено", callback_data=PayCb(payment_id=p["id"], approve=True))
+        kb.button(text="❌ Отклонить", callback_data=PayCb(payment_id=p["id"], approve=False))
+        await message.answer(
+            f"№{p['id']} · {name_with_username(p)}\n"
+            f"{fmt_lessons(p['lessons'])} — <b>{fmt_money(p['amount'])}</b>",
+            reply_markup=kb.as_markup(),
+        )
+
+
+@router.callback_query(PayCb.filter())
+async def payment_decide(callback: CallbackQuery, callback_data: PayCb, pool: asyncpg.Pool, bot: Bot):
+    p = await repo.decide_payment(pool, callback_data.payment_id, callback_data.approve)
+    if p is None:
+        await callback.answer("Эта заявка уже обработана", show_alert=True)
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_reply_markup(reply_markup=None)
+        return
+
+    summary = f"№{p['id']} · {name_with_username(p)} · {fmt_lessons(p['lessons'])} — {fmt_money(p['amount'])}"
+    if p["status"] == "paid":
+        await callback.message.edit_text(
+            f"✅ Оплачено: {summary}\nБаланс ученика: {fmt_lessons(p['new_balance'])}"
+        )
+        await safe_send(
+            bot, p["telegram_id"],
+            f"✅ Оплата подтверждена! Зачислено: {fmt_lessons(p['lessons'])}.\n"
+            f"Баланс: <b>{fmt_lessons(p['new_balance'])}</b>. Можно записываться — «📅 Записаться».",
+        )
+    else:
+        await callback.message.edit_text(f"❌ Отклонено: {summary}")
+        await safe_send(
+            bot, p["telegram_id"],
+            f"❌ Заявка на оплату №{p['id']} ({fmt_money(p['amount'])}) отклонена. "
+            "Если это ошибка — напишите преподавателю.",
+        )
+    await callback.answer()
 
 
 # =====================================================================
@@ -557,23 +705,41 @@ async def broadcast_send(callback: CallbackQuery, callback_data: BroadcastCb, st
 
 SETTINGS_META = {
     # key: (название, подсказка при вводе, тип)
+    "price_per_hour": ("Цена урока (60 мин), $", "Сколько стоит один урок (60 минут) в долларах? Например: 17 или 17.5", "money"),
+    "discount_from": ("Скидка от, уроков", "При покупке от скольких уроков давать скидку? 0 — без скидки.", "count"),
+    "discount_percent": ("Скидка, %", "Какая скидка в процентах? Например: 10", "percent"),
+    "payment_details": ("Как оплатить", "Напишите, как ученикам перевести деньги — это увидит ученик после заявки. "
+                        "Например:\nBit / PayBox: 050-123-45-67 (Анна)\n«-» — убрать.", "text"),
+    "require_balance": ("Запись только при оплаченном балансе", "", "bool"),
     "zoom_link": ("Ссылка на Zoom", "Пришлите постоянную ссылку на вашу Zoom-комнату.\n«-» — убрать ссылку.", "link"),
-    "lesson_duration": ("Длительность урока, мин", "Сколько минут длится урок? Например: 60", "minutes"),
+    "lesson_duration": ("Длительность урока по умолчанию, мин", "Сколько минут длится урок? Например: 60", "minutes"),
     "cancel_hours": ("Отмена учеником не позже, ч", "За сколько часов до урока ученик ещё может сам отменить запись? Например: 12", "hours"),
     "booking_lead_hours": ("Запись не позже, ч", "За сколько часов до начала закрывать запись на окно? Например: 3", "hours"),
     "teacher_contact": ("Контакт для учеников", "Как с вами связаться, если отменять через бота уже поздно? "
                         "Например: @username или телефон.\n«-» — убрать.", "text"),
 }
 
+# Допустимые диапазоны для числовых настроек
+NUMBER_LIMITS = {"minutes": (15, 480), "hours": (0, 168), "count": (0, 200), "percent": (0, 90)}
+
+
+def _setting_display(key: str, value: str) -> str:
+    kind = SETTINGS_META[key][2]
+    if kind == "bool":
+        return "да" if value == "1" else "нет"
+    if kind == "money":
+        return fmt_money(value)
+    return h(value) if value else "—"
+
 
 async def _settings_view(pool) -> tuple[str, InlineKeyboardMarkup]:
     settings = await repo.get_settings(pool)
     lines = ["⚙️ <b>Настройки</b>\n"]
     kb = InlineKeyboardBuilder()
-    for key, (title, _hint, _kind) in SETTINGS_META.items():
-        value = settings.get(key) or "—"
-        lines.append(f"<b>{title}:</b> {h(value)}")
-        kb.button(text=f"✏️ {title}", callback_data=SettingCb(key=key))
+    for key, (title, _hint, kind) in SETTINGS_META.items():
+        lines.append(f"<b>{title}:</b> {_setting_display(key, settings.get(key, ''))}")
+        label = f"🔁 {title}" if kind == "bool" else f"✏️ {title}"
+        kb.button(text=label, callback_data=SettingCb(key=key))
     close_button(kb)
     kb.adjust(1)
     return "\n".join(lines), kb.as_markup()
@@ -584,6 +750,15 @@ async def settings_cmd(message: Message, state: FSMContext, pool: asyncpg.Pool):
     await state.clear()
     text, markup = await _settings_view(pool)
     await message.answer(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+
+
+@router.callback_query(SettingCb.filter(F.key.in_({k for k, v in SETTINGS_META.items() if v[2] == "bool"})))
+async def setting_toggle(callback: CallbackQuery, callback_data: SettingCb, pool: asyncpg.Pool):
+    current = (await repo.get_settings(pool))[callback_data.key]
+    await repo.set_setting(pool, callback_data.key, "0" if current == "1" else "1")
+    text, markup = await _settings_view(pool)
+    await callback.message.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW)
+    await callback.answer("Сохранено")
 
 
 @router.callback_query(SettingCb.filter(F.key.in_(set(SETTINGS_META))))
@@ -600,25 +775,33 @@ async def setting_save(message: Message, state: FSMContext, pool: asyncpg.Pool):
     _title, _hint, kind = SETTINGS_META[key]
     value = message.text.strip()
 
-    if kind in ("minutes", "hours"):
-        limit = 480 if kind == "minutes" else 168
-        low = 15 if kind == "minutes" else 0
-        if not value.isdigit() or not low <= int(value) <= limit:
-            await message.answer(f"Нужно целое число от {low} до {limit}. Попробуйте ещё раз или /cancel.")
+    if kind in NUMBER_LIMITS:
+        low, high = NUMBER_LIMITS[kind]
+        if not value.isdigit() or not low <= int(value) <= high:
+            await message.answer(f"Нужно целое число от {low} до {high}. Попробуйте ещё раз или /cancel.")
             return
+    elif kind == "money":
+        try:
+            price = to_decimal(value.replace(",", ".").lstrip("$"))
+            if not price.is_finite() or not 0 < price <= 10000:
+                raise ValueError
+        except (ArithmeticError, ValueError):
+            await message.answer("Нужна сумма, например 17 или 17.5. Попробуйте ещё раз или /cancel.")
+            return
+        value = str(price.quantize(to_decimal("0.01")))
     elif value == "-":
         value = ""
     elif kind == "link" and not value.startswith(("http://", "https://")):
         await message.answer("Ссылка должна начинаться с https://. Попробуйте ещё раз или /cancel.")
         return
-    elif len(value) > 300:
+    elif len(value) > 500:
         await message.answer("Слишком длинно. Попробуйте ещё раз или /cancel.")
         return
 
     await repo.set_setting(pool, key, value)
     await state.clear()
     text, markup = await _settings_view(pool)
-    note = ("\n\n<i>Новая длительность действует для окон, которые вы откроете дальше.</i>"
+    note = ("\n\n<i>Это значение предлагается по умолчанию при открытии новых окон.</i>"
             if key == "lesson_duration" else "")
     await message.answer("Сохранено ✅\n\n" + text + note, reply_markup=markup,
                          link_preview_options=NO_PREVIEW)

@@ -9,7 +9,8 @@ from aiogram import Bot
 
 from bot import repo
 from bot.config import Config
-from bot.timeutil import fmt_day_long, fmt_time, local, relative_dt
+from bot.pricing import fmt_lessons, to_decimal
+from bot.timeutil import fmt_day_long, fmt_dt, fmt_time, local, relative_dt
 from bot.ui import NO_PREVIEW, h, notify_teachers, safe_send, zoom_line
 
 log = logging.getLogger(__name__)
@@ -49,7 +50,25 @@ async def tick(bot: Bot, pool: asyncpg.Pool, config: Config) -> None:
             f"(не позже чем за {settings['cancel_hours']} ч).",
         )
 
+    await _charge_finished(bot, pool, config)
     await _morning_digest(bot, pool, config, settings, now)
+
+
+async def _charge_finished(bot: Bot, pool: asyncpg.Pool, config: Config) -> None:
+    """Списывает прошедшие уроки и сообщает ученику остаток."""
+    for r in await repo.complete_finished(pool):
+        if not r["telegram_id"]:
+            continue
+        balance = to_decimal(r["balance"])
+        text = (f"✅ Урок {fmt_dt(r['start_at'], config.tz)} завершён. "
+                f"Списано: {fmt_lessons(r['charged'])}.\n")
+        if balance < 0:
+            text += f"Долг: <b>{fmt_lessons(-balance)}</b> — пополните баланс в «📦 Купить уроки»."
+        else:
+            text += f"Осталось: <b>{fmt_lessons(balance)}</b>."
+            if balance < 1:
+                text += "\nЧтобы записаться снова, пополните баланс в «📦 Купить уроки»."
+        await safe_send(bot, r["telegram_id"], text)
 
 
 async def _morning_digest(bot, pool, config: Config, settings: dict, now: datetime) -> None:

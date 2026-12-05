@@ -290,7 +290,7 @@ def enroll_lesson(lesson_id):
             # Блокируем строку урока, чтобы двое не заняли одно окно одновременно
             cur.execute(
                 """
-                SELECT id, capacity FROM lessons
+                SELECT id, capacity, duration_min FROM lessons
                 WHERE id = %s AND status = 'scheduled' AND start_at > now()
                 FOR UPDATE;
                 """,
@@ -318,6 +318,26 @@ def enroll_lesson(lesson_id):
             if counts["taken"] >= lesson["capacity"]:
                 conn.rollback()
                 return jsonify(error="Это время уже занято"), 409
+
+            # Те же правила баланса, что и в боте: оплаченные уроки минус уже сделанные записи
+            cur.execute("SELECT value FROM settings WHERE key = 'require_balance';")
+            setting = cur.fetchone()
+            if setting is None or setting["value"] == "1":
+                cur.execute(
+                    """
+                    SELECT u.balance - coalesce((
+                        SELECT sum(round(l.duration_min / 60.0, 2))
+                          FROM lesson_enrollments e JOIN lessons l ON l.id = e.lesson_id
+                         WHERE e.user_id = u.id AND e.status = 'active' AND l.status = 'scheduled'
+                    ), 0) AS available
+                    FROM users u WHERE u.id = %s FOR UPDATE;
+                    """,
+                    (user_id,),
+                )
+                available = cur.fetchone()["available"]
+                if available < round(lesson["duration_min"] / 60, 2):
+                    conn.rollback()
+                    return jsonify(error="Не хватает оплаченных уроков. Купите уроки в Telegram-боте."), 402
 
             cur.execute(
                 """

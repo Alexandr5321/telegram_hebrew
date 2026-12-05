@@ -30,7 +30,11 @@ def test_main_module_imports():
     kb.AssignCb(lesson_id=2_000_000_000, user_id=2_000_000_000),
     kb.LessonCb(lesson_id=2_000_000_000, action="cancel_ok"),
     kb.SettingCb(key="booking_lead_hours"),
-    kb.StudentCb(user_id=2_000_000_000, action="unblock"),
+    kb.StudentCb(user_id=2_000_000_000, action="balance"),
+    kb.BuyCb(lessons="other"),
+    kb.BuyConfirmCb(lessons="187.5"),
+    kb.PayCb(payment_id=2_000_000_000, approve=True),
+    kb.DurationCb(minutes=90),
 ])
 def test_callback_data_roundtrip(cb):
     packed = cb.pack()

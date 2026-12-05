@@ -6,31 +6,35 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 BTN_BOOK = "📅 Записаться"
 BTN_MY = "📚 Мои уроки"
+BTN_BALANCE = "💰 Баланс"
+BTN_BUY = "📦 Купить уроки"
+BTN_HISTORY = "📜 История"
 BTN_HELP = "❓ Помощь"
 
 BTN_SLOTS = "➕ Открыть окна"
 BTN_SCHEDULE = "🗓 Расписание"
 BTN_STUDENTS = "👥 Ученики"
 BTN_BROADCAST = "📣 Рассылка"
+BTN_PAYMENTS = "💳 Оплаты"
 BTN_SETTINGS = "⚙️ Настройки"
 
-TEACHER_BUTTONS = {BTN_SLOTS, BTN_SCHEDULE, BTN_STUDENTS, BTN_BROADCAST, BTN_SETTINGS}
+TEACHER_BUTTONS = {BTN_SLOTS, BTN_SCHEDULE, BTN_STUDENTS, BTN_PAYMENTS, BTN_BROADCAST, BTN_SETTINGS}
+STUDENT_BUTTONS = {BTN_BOOK, BTN_MY, BTN_BALANCE, BTN_BUY, BTN_HISTORY, BTN_HELP}
 
 
 def student_menu() -> ReplyKeyboardMarkup:
     kb = ReplyKeyboardBuilder()
-    kb.button(text=BTN_BOOK)
-    kb.button(text=BTN_MY)
-    kb.button(text=BTN_HELP)
-    kb.adjust(2, 1)
+    for text in (BTN_BOOK, BTN_MY, BTN_BALANCE, BTN_BUY, BTN_HISTORY, BTN_HELP):
+        kb.button(text=text)
+    kb.adjust(2, 2, 2)
     return kb.as_markup(resize_keyboard=True)
 
 
 def teacher_menu() -> ReplyKeyboardMarkup:
     kb = ReplyKeyboardBuilder()
-    for text in (BTN_SCHEDULE, BTN_SLOTS, BTN_STUDENTS, BTN_BROADCAST, BTN_SETTINGS):
+    for text in (BTN_SCHEDULE, BTN_SLOTS, BTN_STUDENTS, BTN_PAYMENTS, BTN_BROADCAST, BTN_SETTINGS):
         kb.button(text=text)
-    kb.adjust(2, 2, 1)
+    kb.adjust(2, 2, 2)
     return kb.as_markup(resize_keyboard=True)
 
 
@@ -60,6 +64,14 @@ class MyCancelCb(CallbackData, prefix="mc"):
     confirm: bool = False
 
 
+class BuyCb(CallbackData, prefix="by"):
+    lessons: str  # число уроков ("10", "2.5") или "other"
+
+
+class BuyConfirmCb(CallbackData, prefix="bk"):
+    lessons: str
+
+
 # преподаватель
 class ApproveCb(CallbackData, prefix="ap"):
     user_id: int
@@ -70,8 +82,17 @@ class NewSlotDayCb(CallbackData, prefix="nd"):
     day: str  # ISO-дата или "other"
 
 
+class DurationCb(CallbackData, prefix="du"):
+    minutes: int
+
+
 class RepeatCb(CallbackData, prefix="rp"):
     weeks: int
+
+
+class PayCb(CallbackData, prefix="py"):
+    payment_id: int
+    approve: bool
 
 
 class SchedCb(CallbackData, prefix="sc"):
@@ -94,7 +115,7 @@ class StudentsCb(CallbackData, prefix="st"):
 
 class StudentCb(CallbackData, prefix="su"):
     user_id: int
-    action: str = "view"  # view | block | unblock
+    action: str = "view"  # view | block | unblock | balance
 
 
 class BroadcastCb(CallbackData, prefix="bc"):

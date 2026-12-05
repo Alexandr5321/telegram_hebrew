@@ -4,6 +4,7 @@
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -42,7 +43,7 @@ def test_migrations_are_idempotent():
     async def t(pool):
         assert await db.apply_migrations(pool) == []
         names = [r["name"] for r in await pool.fetch("SELECT name FROM schema_migrations")]
-        assert names == ["001_init.sql", "002_telegram_bot.sql"]
+        assert names == ["001_init.sql", "002_telegram_bot.sql", "003_balance_payments.sql"]
     run(t)
 
 
@@ -183,4 +184,94 @@ def test_settings():
         await repo.set_setting(pool, "zoom_link", "https://zoom.us/j/1")
         await repo.set_setting(pool, "zoom_link", "https://zoom.us/j/2")
         assert (await repo.get_settings(pool))["zoom_link"] == "https://zoom.us/j/2"
+    run(t)
+
+
+def test_booking_requires_balance_and_reserves_it():
+    async def t(pool):
+        anna = await student(pool, 1)
+        hour1 = await repo.add_slot(pool, now() + timedelta(days=2), 60)
+        hour2 = await repo.add_slot(pool, now() + timedelta(days=3), 60)
+        long = await repo.add_slot(pool, now() + timedelta(days=4), 90)
+
+        assert (await repo.book(pool, anna["id"], hour1, 3, check_balance=True))[0] is BookResult.NO_BALANCE
+        assert await repo.adjust_balance(pool, anna["id"], Decimal("2"), "тест") == Decimal("2")
+
+        assert (await repo.book(pool, anna["id"], hour1, 3, check_balance=True))[0] is BookResult.OK
+        # остался 1 свободный урок — на 90 минут (1.5) не хватит, на 60 хватит
+        assert (await repo.book(pool, anna["id"], long, 3, check_balance=True))[0] is BookResult.NO_BALANCE
+        assert (await repo.book(pool, anna["id"], hour2, 3, check_balance=True))[0] is BookResult.OK
+
+        bal = await repo.user_balance(pool, anna["id"])
+        assert (bal["balance"], bal["reserved"], bal["available"]) == (2, 2, 0)
+
+        # отмена возвращает урок в доступные
+        await repo.cancel_enrollment(pool, anna["id"], hour2, 12)
+        assert (await repo.user_balance(pool, anna["id"]))["available"] == 1
+        # преподаватель может записать и без баланса
+        assert (await repo.book(pool, anna["id"], long, 0, check_balance=False))[0] is BookResult.OK
+    run(t)
+
+
+def test_payment_flow():
+    async def t(pool):
+        anna = await student(pool, 1)
+        p1 = await repo.create_payment(pool, anna["id"], Decimal("10"), Decimal("153"))
+        p2 = await repo.create_payment(pool, anna["id"], Decimal("3"), Decimal("51"))
+        assert p1["status"] == "pending"
+        assert len(await repo.pending_payments(pool)) == 2
+
+        ok = await repo.decide_payment(pool, p1["id"], approve=True)
+        assert ok["status"] == "paid" and ok["new_balance"] == 10 and ok["telegram_id"] == 1
+        # повторное нажатие не начисляет второй раз
+        assert await repo.decide_payment(pool, p1["id"], approve=True) is None
+
+        rejected = await repo.decide_payment(pool, p2["id"], approve=False)
+        assert rejected["status"] == "rejected" and rejected["new_balance"] is None
+        assert (await repo.user_balance(pool, anna["id"]))["balance"] == 10
+        assert await repo.pending_payments(pool) == []
+
+        assert await repo.adjust_balance(pool, anna["id"], Decimal("-1.5"), "пропуск") == Decimal("8.5")
+        _lessons, payments = await repo.user_history(pool, anna["id"])
+        assert [p["kind"] for p in payments] == ["adjustment", "purchase"]
+    run(t)
+
+
+def test_finished_lessons_are_charged_once():
+    async def t(pool):
+        anna = await student(pool, 1)
+        await repo.adjust_balance(pool, anna["id"], Decimal("2"), "")
+        lid = await repo.add_slot(pool, now() + timedelta(days=1), 90)
+        other = await repo.add_slot(pool, now() + timedelta(days=2), 60)
+        await repo.book(pool, anna["id"], lid, 0)
+        await repo.book(pool, anna["id"], other, 0)
+
+        # урок «прошёл»
+        await pool.execute(
+            "UPDATE lessons SET start_at = now() - interval '2 hours' WHERE id = $1", lid
+        )
+        done = await repo.complete_finished(pool)
+        assert len(done) == 1
+        assert done[0]["lesson_id"] == lid and done[0]["charged"] == Decimal("1.5")
+        assert done[0]["balance"] == Decimal("0.5") and done[0]["telegram_id"] == 1
+        assert await repo.complete_finished(pool) == []
+
+        # в расписании прошедший урок остаётся с именем ученика, а не «свободно»
+        sched = await repo.schedule(pool, now() - timedelta(days=1), now() + timedelta(days=1))
+        assert sched[0]["students"] == "Анна"
+        lessons, _payments = await repo.user_history(pool, anna["id"])
+        assert [r["charged"] for r in lessons] == [Decimal("1.5")]
+        # в «Мои уроки» остался только будущий
+        assert [r["id"] for r in await repo.user_upcoming(pool, anna["id"])] == [other]
+    run(t)
+
+
+def test_balance_can_go_negative_as_debt():
+    async def t(pool):
+        anna = await student(pool, 1)
+        lid = await repo.add_slot(pool, now() + timedelta(days=1), 60)
+        await repo.book(pool, anna["id"], lid, 0)  # записала преподавательница, баланс 0
+        await pool.execute("UPDATE lessons SET start_at = now() - interval '3 hours' WHERE id = $1", lid)
+        done = await repo.complete_finished(pool)
+        assert done[0]["balance"] == Decimal("-1")
     run(t)
