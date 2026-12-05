@@ -1,0 +1,16 @@
+services:
+  rsyslog:
+    build: ./rsyslog
+    ports:
+      - "514:514/udp"
+    volumes:
+      - rsyslog_logs:/var/log
+    networks:
+      - logging_network
+
+volumes:
+  rsyslog_logs:
+
+networks:
+  logging_network:
+    external: true

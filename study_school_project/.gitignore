@@ -1,0 +1,15 @@
+# Python / venv
+__pycache__/
+*.pyc
+bin/
+lib/
+include/
+pyvenv.cfg
+.venv/
+
+# Секреты и локальные данные
+.env
+*cookies*
+nginx/ssl/
+postgres_data/
+.postgres_data
