@@ -48,6 +48,8 @@ async def notify_teachers(bot: Bot, config: Config, text: str,
         await safe_send(bot, teacher_id, text, reply_markup=reply_markup)
 
 
-def zoom_line(lesson_link: str | None, settings: dict[str, str]) -> str:
-    link = lesson_link or settings.get("zoom_link")
+def zoom_line(lesson_link: str | None, settings: dict[str, str],
+              student_link: str | None = None) -> str:
+    """Ссылка на урок: у конкретного урока → личная ученика → общая из настроек."""
+    link = lesson_link or student_link or settings.get("zoom_link")
     return f"\n🔗 {h(link)}" if link else ""

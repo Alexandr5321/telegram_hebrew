@@ -28,7 +28,7 @@ from bot.timeutil import (
     build_starts, fmt_day, fmt_day_long, fmt_dt, fmt_time, local, parse_date, parse_times,
     week_bounds,
 )
-from bot.ui import NO_PREVIEW, full_name, h, name_with_username, safe_send
+from bot.ui import NO_PREVIEW, full_name, h, name_with_username, safe_send, zoom_line
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +56,10 @@ class NewSlots(StatesGroup):
 
 
 class EditBalance(StatesGroup):
+    value = State()
+
+
+class EditLink(StatesGroup):
     value = State()
 
 
@@ -277,6 +281,8 @@ async def lesson_view(callback: CallbackQuery, callback_data: LessonCb,
         text += "Ученик: " + ", ".join(
             f"{name_with_username(s)} (баланс: {fmt_lessons(s['balance'])})" for s in students
         )
+        settings = await repo.get_settings(pool)
+        text += zoom_line(lesson["zoom_link"], settings, students[0]["lesson_link"])
         if ended:
             text += ("\n\nУрок прошёл, уроки списаны. Если урока не было — "
                      "верните уроки в карточке ученика (👥 Ученики → имя → 💰 Изменить баланс).")
@@ -492,12 +498,15 @@ async def _student_view(pool, config: Config, user) -> tuple[str, InlineKeyboard
         lines.append(f"Email: {h(user['email'])}")
     lines.append(f"💰 Баланс: {fmt_lessons(bal['balance'])}"
                  + (f" (под записи: {fmt_lessons(bal['reserved'])})" if bal["reserved"] else ""))
+    lines.append(f"🔗 Ссылка на урок: {h(user['lesson_link'])}" if user["lesson_link"]
+                 else "🔗 Ссылка на урок: общая из настроек")
     lines.append("")
     lines.append("Ближайшие уроки:" if lessons else "Записей нет.")
     lines += [f"• {fmt_dt(lesson['start_at'], config.tz)}" for lesson in lessons]
 
     kb = InlineKeyboardBuilder()
     kb.button(text="💰 Изменить баланс", callback_data=StudentCb(user_id=user["id"], action="balance"))
+    kb.button(text="🔗 Ссылка на урок", callback_data=StudentCb(user_id=user["id"], action="link"))
     if user["status"] == "approved":
         kb.button(text="🚫 Заблокировать", callback_data=StudentCb(user_id=user["id"], action="block"))
     elif user["status"] == "blocked":
@@ -534,6 +543,39 @@ async def student_block(callback: CallbackQuery, callback_data: StudentCb, pool:
                               "при необходимости отмените их в расписании.", show_alert=True)
     else:
         await callback.answer("Разблокирован(а)")
+
+
+@router.callback_query(StudentCb.filter(F.action == "link"))
+async def link_edit_start(callback: CallbackQuery, callback_data: StudentCb, state: FSMContext,
+                          pool: asyncpg.Pool):
+    user = await repo.get_user(pool, callback_data.user_id)
+    if user is None:
+        await callback.answer("Ученик не найден", show_alert=True)
+        return
+    await state.set_state(EditLink.value)
+    await state.update_data(user_id=user["id"])
+    current = h(user["lesson_link"]) if user["lesson_link"] else "не задана (используется общая)"
+    await callback.message.answer(
+        f"Ссылка на урок для {name_with_username(user)}: {current}\n\n"
+        "Пришлите ссылку на личный канал ученика. В Discord: правой кнопкой по каналу → "
+        "«Копировать ссылку».\nБот будет присылать её в напоминании за час и в «📚 Мои уроки».\n\n"
+        "«-» — убрать личную ссылку. /cancel — отмена",
+        link_preview_options=NO_PREVIEW,
+    )
+    await callback.answer()
+
+
+@router.message(EditLink.value, F.text, NOT_MENU)
+async def link_edit_save(message: Message, state: FSMContext, pool: asyncpg.Pool, config: Config):
+    value = message.text.strip()
+    if value != "-" and (not value.startswith(("http://", "https://")) or len(value) > 500 or " " in value):
+        await message.answer("Нужна ссылка, начинающаяся с https://. Попробуйте ещё раз или /cancel.")
+        return
+    user_id = (await state.get_data())["user_id"]
+    await state.clear()
+    user = await repo.set_user_lesson_link(pool, user_id, None if value == "-" else value)
+    text, markup = await _student_view(pool, config, user)
+    await message.answer("Сохранено ✅\n\n" + text, reply_markup=markup, link_preview_options=NO_PREVIEW)
 
 
 @router.callback_query(StudentCb.filter(F.action == "balance"))
@@ -711,7 +753,9 @@ SETTINGS_META = {
     "payment_details": ("Как оплатить", "Напишите, как ученикам перевести деньги — это увидит ученик после заявки. "
                         "Например:\nBit / PayBox: 050-123-45-67 (Анна)\n«-» — убрать.", "text"),
     "require_balance": ("Запись только при оплаченном балансе", "", "bool"),
-    "zoom_link": ("Ссылка на Zoom", "Пришлите постоянную ссылку на вашу Zoom-комнату.\n«-» — убрать ссылку.", "link"),
+    "zoom_link": ("Общая ссылка на урок", "Пришлите ссылку, которую получат ученики без личной ссылки "
+                  "(Zoom, Discord и т.п.). Личную ссылку ученика задают в его карточке: "
+                  "👥 Ученики → имя → 🔗 Ссылка на урок.\n«-» — убрать.", "link"),
     "lesson_duration": ("Длительность урока по умолчанию, мин", "Сколько минут длится урок? Например: 60", "minutes"),
     "cancel_hours": ("Отмена учеником не позже, ч", "За сколько часов до урока ученик ещё может сам отменить запись? Например: 12", "hours"),
     "booking_lead_hours": ("Запись не позже, ч", "За сколько часов до начала закрывать запись на окно? Например: 3", "hours"),

@@ -115,7 +115,7 @@ class StudentsCb(CallbackData, prefix="st"):
 
 class StudentCb(CallbackData, prefix="su"):
     user_id: int
-    action: str = "view"  # view | block | unblock | balance
+    action: str = "view"  # view | block | unblock | balance | link
 
 
 class BroadcastCb(CallbackData, prefix="bc"):

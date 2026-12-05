@@ -31,6 +31,7 @@ def test_main_module_imports():
     kb.LessonCb(lesson_id=2_000_000_000, action="cancel_ok"),
     kb.SettingCb(key="booking_lead_hours"),
     kb.StudentCb(user_id=2_000_000_000, action="balance"),
+    kb.StudentCb(user_id=2_000_000_000, action="link"),
     kb.BuyCb(lessons="other"),
     kb.BuyConfirmCb(lessons="187.5"),
     kb.PayCb(payment_id=2_000_000_000, approve=True),

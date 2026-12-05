@@ -7,7 +7,7 @@ from enum import Enum
 import asyncpg
 
 DEFAULT_SETTINGS = {
-    "zoom_link": "",             # постоянная ссылка на Zoom-комнату преподавателя
+    "zoom_link": "",             # общая ссылка на урок (Zoom, Discord…), если у ученика нет личной
     "lesson_duration": "60",     # длительность урока по умолчанию, минут
     "cancel_hours": "12",        # ученик может сам отменить урок не позже чем за N часов
     "booking_lead_hours": "3",   # записаться можно не позже чем за N часов до начала
@@ -70,6 +70,12 @@ async def create_tg_user(
 async def set_user_status(pool: asyncpg.Pool, user_id: int, status: str):
     return await pool.fetchrow(
         "UPDATE users SET status = $2 WHERE id = $1 RETURNING *", user_id, status
+    )
+
+
+async def set_user_lesson_link(pool: asyncpg.Pool, user_id: int, link: str | None):
+    return await pool.fetchrow(
+        "UPDATE users SET lesson_link = $2 WHERE id = $1 RETURNING *", user_id, link
     )
 
 
@@ -355,7 +361,8 @@ async def take_due_reminders(pool: asyncpg.Pool, kind: str):
            AND l.status = 'scheduled'
            AND u.telegram_id IS NOT NULL
            AND {where}
-        RETURNING u.telegram_id, u.first_name, l.id AS lesson_id, l.start_at, l.zoom_link
+        RETURNING u.telegram_id, u.first_name, u.lesson_link,
+                  l.id AS lesson_id, l.start_at, l.zoom_link
         """
     )
 

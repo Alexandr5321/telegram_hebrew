@@ -196,7 +196,7 @@ async def my_lessons(message: Message, state: FSMContext, user, pool: asyncpg.Po
     for lesson in lessons:
         lines.append(
             f"\n📖 <b>{fmt_dt(lesson['start_at'], config.tz)}</b>, {lesson['duration_min']} мин"
-            + zoom_line(lesson["zoom_link"], settings)
+            + zoom_line(lesson["zoom_link"], settings, user["lesson_link"])
         )
         kb.button(text=f"❌ Отменить {fmt_dt(lesson['start_at'], config.tz)}",
                   callback_data=MyCancelCb(lesson_id=lesson["id"]))

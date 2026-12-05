@@ -43,7 +43,8 @@ def test_migrations_are_idempotent():
     async def t(pool):
         assert await db.apply_migrations(pool) == []
         names = [r["name"] for r in await pool.fetch("SELECT name FROM schema_migrations")]
-        assert names == ["001_init.sql", "002_telegram_bot.sql", "003_balance_payments.sql"]
+        assert names == ["001_init.sql", "002_telegram_bot.sql", "003_balance_payments.sql",
+                         "004_student_lesson_link.sql"]
     run(t)
 
 
@@ -274,4 +275,17 @@ def test_balance_can_go_negative_as_debt():
         await pool.execute("UPDATE lessons SET start_at = now() - interval '3 hours' WHERE id = $1", lid)
         done = await repo.complete_finished(pool)
         assert done[0]["balance"] == Decimal("-1")
+    run(t)
+
+
+def test_student_lesson_link_in_reminders():
+    async def t(pool):
+        anna = await student(pool, 1)
+        user = await repo.set_user_lesson_link(pool, anna["id"], "https://discord.com/channels/1/2")
+        assert user["lesson_link"] == "https://discord.com/channels/1/2"
+        lid = await repo.add_slot(pool, now() + timedelta(minutes=30), 60)
+        await repo.book(pool, anna["id"], lid, 0)
+        due = await repo.take_due_reminders(pool, "1h")
+        assert due[0]["lesson_link"] == "https://discord.com/channels/1/2"
+        assert (await repo.set_user_lesson_link(pool, anna["id"], None))["lesson_link"] is None
     run(t)

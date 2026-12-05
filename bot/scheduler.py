@@ -38,7 +38,7 @@ async def tick(bot: Bot, pool: asyncpg.Pool, config: Config) -> None:
         await safe_send(
             bot, r["telegram_id"],
             f"⏰ Урок иврита начнётся в <b>{fmt_time(r['start_at'], config.tz)}</b>"
-            f" (через {minutes} мин)." + zoom_line(r["zoom_link"], settings),
+            f" (через {minutes} мин)." + zoom_line(r["zoom_link"], settings, r["lesson_link"]),
             link_preview_options=NO_PREVIEW,
         )
 
