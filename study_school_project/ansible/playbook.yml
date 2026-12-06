@@ -1,0 +1,99 @@
+---
+- name: Configuration files
+  hosts: webservers
+  become: true
+
+  vars_files:
+    - secrets.yml
+
+  tasks:
+    - name: Install Required Tools
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+          - git
+          - ufw
+          - openssl
+        state: present
+        update_cache: true
+    
+    - name: Status Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+    
+    - name: Create workdir
+      ansible.builtin.file:
+        path: /opt/hebrew-study-school
+        state: directory
+        owner: wrag
+        group: wrag 
+    
+    - name: Automate Git Pull
+      ansible.builtin.git:
+        repo: git@github.com:Alexandr5321/study_school_project.git
+        dest: /opt/hebrew-study-school
+        key_file: /home/wrag/.ssh/hebrew_study_school_ed25519
+        update: true
+
+    - name: Write .env with secrets from vault
+      ansible.builtin.copy:
+        dest: /opt/hebrew-study-school/.env
+        content: |
+          SECRET_KEY={{ secret_key }}
+          POSTGRES_PASSWORD={{ postgres_password | default('postgres') }}
+          TELEGRAM_BOT_TOKEN={{ telegram_bot_token }}
+          TEACHER_IDS={{ teacher_ids }}
+        owner: wrag
+        group: wrag
+        mode: "0600"
+      no_log: true
+
+    - name: Generate self-signed SSL certificate
+      ansible.builtin.command:
+        cmd: >
+          openssl req -x509 -nodes -days 365
+          -newkey rsa:2048
+          -keyout /opt/hebrew-study-school/nginx/ssl/server.key
+          -out /opt/hebrew-study-school/nginx/ssl/server.cert
+          -subj "/CN=localhost"
+        creates: /opt/hebrew-study-school/nginx/ssl/server.cert
+
+    - name: Create logging network
+      community.docker.docker_network:
+        name: logging_network
+        state: present
+
+    - name: Deploy application
+      ansible.builtin.command:
+        cmd: docker compose -f docker-compose-application.yml -p application up -d --build
+        chdir: /opt/hebrew-study-school
+    
+    - name: Deploy monitoring
+      ansible.builtin.command:
+        cmd: docker compose -f docker-compose-monitoring.yml -p monitoring up -d
+        chdir: /opt/hebrew-study-school
+
+    - name: Deploy logging
+      ansible.builtin.command:
+        cmd: docker compose -f docker-compose-logging.yml -p logging up -d --build
+        chdir: /opt/hebrew-study-school
+
+    - name: Allow SSH
+      community.general.ufw:
+        rule: allow
+        port: "22"
+        src: "192.168.100.6"
+        proto: tcp
+
+
+    - name: Allow outgoing traffic
+      community.general.ufw:
+        direction: outgoing
+        policy: allow
+
+    - name: Enable UFW
+      community.general.ufw:
+        state: enabled
